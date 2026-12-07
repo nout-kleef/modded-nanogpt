@@ -34,6 +34,10 @@ from torch import Tensor
 
 NEVER_READ = -1
 NOT_STORED = -1
+# Rows move between an arena and the GPU in chunks of this many, through a staging
+# buffer that is page-locked for the host tier. So only this buffer is pinned, never
+# the arena, and no transient copy exceeds a chunk (96 MB of n-gram rows).
+STAGING_ROWS = 2**16
 
 
 class DeadRowError(RuntimeError):
@@ -72,6 +76,13 @@ class Tier:
         self.first_slot = first_slot
         self.num_slots = num_slots
         self.arena = torch.empty(num_slots, row_dim, dtype=dtype, device=arena_device)
+        self.staging = torch.empty(
+            STAGING_ROWS,
+            row_dim,
+            dtype=dtype,
+            device=arena_device,
+            pin_memory=arena_device.type != index_device.type,
+        )
         # A stack: the slots freed last are reused first, so the arena pages ever
         # touched are those of the tier's peak use, not of its capacity.
         self.free_slots = torch.arange(
@@ -98,13 +109,19 @@ class Tier:
 
     def read(self, slots: Tensor, out: Tensor) -> None:
         positions = self.holds(slots).nonzero().squeeze(1)
-        out[positions] = self.arena[self._arena_rows(slots[positions])].to(out.device)
+        for chunk in positions.split(STAGING_ROWS):
+            staged = self.staging[: chunk.numel()]
+            torch.index_select(
+                self.arena, 0, self._arena_rows(slots[chunk]), out=staged
+            )
+            out[chunk] = staged.to(out.device)
 
     def write(self, slots: Tensor, values: Tensor) -> None:
         positions = self.holds(slots).nonzero().squeeze(1)
-        self.arena[self._arena_rows(slots[positions])] = values[positions].to(
-            self.arena.device
-        )
+        for chunk in positions.split(STAGING_ROWS):
+            staged = self.staging[: chunk.numel()]
+            staged.copy_(values[chunk])
+            self.arena[self._arena_rows(slots[chunk])] = staged
 
     def _arena_rows(self, slots: Tensor) -> Tensor:
         return (slots - self.first_slot).to(self.arena.device)

@@ -7,6 +7,7 @@ from torch import Tensor
 
 from track_1_short.perf.live_row_store import (
     NEVER_READ,
+    STAGING_ROWS,
     CapacityError,
     DeadRowError,
     LiveRowStore,
@@ -158,21 +159,31 @@ def test_rows_never_committed_read_as_zeros() -> None:
     assert not bits(values).any()
 
 
-def test_every_bit_pattern_round_trips_through_each_tier() -> None:
-    num_rows = 2**16 // ROW_DIM
-    every_pattern = (
-        torch.arange(-(2**15), 2**15, dtype=torch.int16, device=DEVICE)
-        .view(num_rows, ROW_DIM)
-        .view(DTYPE)
-    )
+def assert_round_trip_through_each_tier(values: Tensor) -> None:
+    num_rows = values.shape[0]
     rows = on_device(np.arange(num_rows))
     last_read = last_read_cycles(num_rows, [np.arange(num_rows)] * 2)
-    for gpu_slots, host_slots in ((num_rows, 0), (0, num_rows)):
+    for gpu_slots, host_slots in tier_splits(num_rows):
         store = LiveRowStore(last_read, ROW_DIM, DTYPE, gpu_slots, host_slots, DEVICE)
 
-        store.commit(rows, every_pattern)
+        store.commit(rows, values)
 
-        assert_same_bits(store.gather(rows), every_pattern)
+        assert_same_bits(store.gather(rows), values)
+        assert_same_bits(store.gather(rows.flip(0)), values.flip(0))
+
+
+def test_every_bit_pattern_round_trips_through_each_tier() -> None:
+    every_pattern = torch.arange(-(2**15), 2**15, dtype=torch.int16, device=DEVICE)
+
+    assert_round_trip_through_each_tier(every_pattern.view(-1, ROW_DIM).view(DTYPE))
+
+
+def test_more_rows_than_the_staging_buffer_round_trip_through_each_tier() -> None:
+    two_full_chunks_and_a_partial_one = 2 * STAGING_ROWS + 300
+
+    assert_round_trip_through_each_tier(
+        random_bit_patterns(two_full_chunks_and_a_partial_one, seed=0)
+    )
 
 
 def test_slot_is_reused_once_the_last_read_has_passed() -> None:
