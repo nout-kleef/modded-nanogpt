@@ -1,0 +1,13 @@
+ARG SYSTEM_IMAGE
+FROM ${SYSTEM_IMAGE}
+ARG UV_SHA256
+ARG WHEELS_SHA256
+RUN uv --no-cache venv --python /usr/bin/python3 /opt/venv \
+ && uv --no-cache pip install --python /opt/venv/bin/python --offline --no-index \
+      --link-mode copy --compile-bytecode --find-links /wheels \
+      torch==2.10.0 huggingface-hub==1.29.0 kernels==0.16.1 typing-extensions==4.15.0 \
+      numpy tqdm setuptools tiktoken \
+ && ln -s "$(/opt/venv/bin/python -c 'import nvidia.cuda_runtime as m; print(m.__path__[0])')" /opt/cuda-headers
+ENV CUDA_HOME=/opt/cuda-headers
+ENV PATH=/opt/venv/bin:${PATH}
+ENV HF_HUB_OFFLINE=1
