@@ -8,9 +8,10 @@ So a row's value needs storing only while the row is live: from its first update
 its last read.
 
 Contract:
-  - gather(rows) returns the open cycle's rows as the full table would hold them: the
-    bits last committed, zeros for a row never committed. A row whose last read was an
-    earlier cycle raises DeadRowError.
+  - gather(rows, out) writes the open cycle's rows into `out` ([len(rows), row_dim],
+    on the GPU) as the full table would hold them: the bits last committed, zeros for
+    a row never committed. A row whose last read was an earlier cycle raises
+    DeadRowError.
   - commit(rows, values) closes the open cycle: `rows` are the distinct rows it read,
     `values` what its update event left in them. A row read again later keeps or takes
     a slot; a row at its last read gives its slot back.
@@ -152,15 +153,12 @@ class LiveRowStore:
     def live_rows(self) -> int:
         return sum(tier.slots_in_use for tier in self.tiers)
 
-    def gather(self, rows: Tensor) -> Tensor:
+    def gather(self, rows: Tensor, out: Tensor) -> None:
         self._require_not_dead(rows)
         slots = self.slot_of_row[rows]
-        values = self.gpu_tier.arena.new_zeros(
-            rows.numel(), self.gpu_tier.arena.shape[1]
-        )
+        out.zero_()
         for tier in self.tiers:
-            tier.read(slots, values)
-        return values
+            tier.read(slots, out)
 
     def commit(self, rows: Tensor, values: Tensor) -> None:
         read_again = self.last_read_cycle[rows] > self.open_cycle

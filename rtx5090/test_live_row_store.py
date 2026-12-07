@@ -84,6 +84,13 @@ def bits(values: Tensor) -> Tensor:
     return values.view(torch.int16)
 
 
+def gathered(store: LiveRowStore, rows: Tensor) -> Tensor:
+    # Not empty memory, which is often zeros already: the store must clear the buffer.
+    out = torch.ones(rows.numel(), ROW_DIM, dtype=DTYPE, device=DEVICE)
+    store.gather(rows, out)
+    return out
+
+
 def assert_same_bits(actual: Tensor, expected: Tensor) -> None:
     assert actual.dtype == expected.dtype and actual.device == expected.device
     assert torch.equal(bits(actual), bits(expected))
@@ -97,12 +104,12 @@ def replay_against_dense_table(
     expected_live = live_rows_after_each_event(schedule)
     for cycle, cycle_rows in enumerate(schedule[:-1]):
         rows = on_device(cycle_rows)
-        assert_same_bits(store.gather(rows), table[rows])
+        assert_same_bits(gathered(store, rows), table[rows])
         table[rows] = random_bit_patterns(rows.numel(), seed=cycle)
         store.commit(rows, table[rows])
         assert store.live_rows == expected_live[cycle]
     for rows in on_device(schedule[-1]).split(7):
-        assert_same_bits(store.gather(rows), table[rows])
+        assert_same_bits(gathered(store, rows), table[rows])
     return store
 
 
@@ -153,7 +160,7 @@ def test_rows_never_committed_read_as_zeros() -> None:
     schedule = [np.arange(NUM_ROWS), np.arange(NUM_ROWS)]
     store = store_for(schedule, gpu_slots=0, host_slots=0)
 
-    values = store.gather(on_device(np.arange(NUM_ROWS)))
+    values = gathered(store, on_device(np.arange(NUM_ROWS)))
 
     assert values.shape == (NUM_ROWS, ROW_DIM) and values.dtype == DTYPE
     assert not bits(values).any()
@@ -168,8 +175,8 @@ def assert_round_trip_through_each_tier(values: Tensor) -> None:
 
         store.commit(rows, values)
 
-        assert_same_bits(store.gather(rows), values)
-        assert_same_bits(store.gather(rows.flip(0)), values.flip(0))
+        assert_same_bits(gathered(store, rows), values)
+        assert_same_bits(gathered(store, rows.flip(0)), values.flip(0))
 
 
 def test_every_bit_pattern_round_trips_through_each_tier() -> None:
@@ -203,7 +210,7 @@ def test_row_committed_once_is_served_in_the_final_pseudo_cycle() -> None:
     for gpu_slots, host_slots in ((2, 0), (0, 2)):
         store = replay_against_dense_table(schedule, gpu_slots, host_slots)
 
-        assert_same_bits(store.gather(on_device([0])), committed_once)
+        assert_same_bits(gathered(store, on_device([0])), committed_once)
 
 
 def test_reading_a_row_after_its_last_read_raises() -> None:
@@ -213,14 +220,14 @@ def test_reading_a_row_after_its_last_read_raises() -> None:
     store.commit(rows, random_bit_patterns(2, seed=0))
 
     with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0"):
-        store.gather(rows)
+        gathered(store, rows)
 
 
 def test_reading_a_row_the_schedule_never_reads_raises() -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
 
     with expect.assertRaisesRegex(DeadRowError, "row 1"):
-        store.gather(on_device([0, 1]))
+        gathered(store, on_device([0, 1]))
 
 
 def test_new_rows_fill_the_gpu_tier_before_the_host_tier() -> None:

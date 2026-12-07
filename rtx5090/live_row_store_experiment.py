@@ -258,7 +258,8 @@ def checked_gather(
     store: LiveRowStore, written: WrittenRows, host_rows: np.ndarray, watch: Stopwatch
 ) -> Tensor:
     rows = torch.from_numpy(host_rows).to(DEVICE)
-    values = watch.time(store.gather, rows)
+    values = torch.empty(rows.numel(), NGRAM_DIM, dtype=torch.bfloat16, device=DEVICE)
+    watch.time(store.gather, rows, values)
     if not torch.equal(values.view(torch.int16), written.expected_bits(rows)):
         raise AssertionError(f"a gather of cycle {store.open_cycle} has wrong bits")
     return rows
