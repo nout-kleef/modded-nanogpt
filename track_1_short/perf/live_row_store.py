@@ -7,7 +7,7 @@ update events, and the event that closes a cycle changes only the rows that cycl
 So a row's value needs storing only while the row is live: from its first update until
 its last read.
 
-Contract:
+Contract (row ids are integer tensors on the GPU):
   - gather(rows, out) writes the open cycle's rows into `out` ([len(rows), row_dim],
     on the GPU) as the full table would hold them: the bits last committed, zeros for
     a row never committed. A row whose last read was an earlier cycle raises
@@ -154,6 +154,7 @@ class LiveRowStore:
         return sum(tier.slots_in_use for tier in self.tiers)
 
     def gather(self, rows: Tensor, out: Tensor) -> None:
+        self._require_table_rows(out)
         self._require_not_dead(rows)
         slots = self.slot_of_row[rows]
         out.zero_()
@@ -161,6 +162,7 @@ class LiveRowStore:
             tier.read(slots, out)
 
     def commit(self, rows: Tensor, values: Tensor) -> None:
+        self._require_table_rows(values)
         read_again = self.last_read_cycle[rows] > self.open_cycle
         stored = self.slot_of_row[rows] != NOT_STORED
         self._release_slots(rows[stored & ~read_again])
@@ -170,12 +172,19 @@ class LiveRowStore:
             tier.write(slots, values)
         self.open_cycle += 1
 
+    def _require_table_rows(self, values: Tensor) -> None:
+        # A copy between unlike tensors would convert or broadcast, silently.
+        arena = self.gpu_tier.arena
+        assert (values.dtype, values.shape[1:]) == (arena.dtype, arena.shape[1:]), (
+            f"{values.dtype} rows shaped {tuple(values.shape)} are not the table's"
+        )
+
     def _require_not_dead(self, rows: Tensor) -> None:
         dead = rows[self.last_read_cycle[rows] < self.open_cycle]
         if dead.numel():
             raise DeadRowError(
-                f"cycle {self.open_cycle} reads {dead.numel()} rows after their last "
-                f"read, such as row {dead[0].item()}"
+                f"cycle {self.open_cycle} reads {dead.numel()} rows whose last read "
+                f"was earlier or never, such as row {dead[0].item()}"
             )
 
     def _release_slots(self, rows: Tensor) -> None:

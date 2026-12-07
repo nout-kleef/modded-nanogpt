@@ -219,15 +219,28 @@ def test_reading_a_row_after_its_last_read_raises() -> None:
     rows = on_device([0, 1])
     store.commit(rows, random_bit_patterns(2, seed=0))
 
-    with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0"):
+    with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0$"):
         gathered(store, rows)
 
 
 def test_reading_a_row_the_schedule_never_reads_raises() -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
 
-    with expect.assertRaisesRegex(DeadRowError, "row 1"):
+    with expect.assertRaisesRegex(DeadRowError, "cycle 0 reads 1 rows .* row 1$"):
         gathered(store, on_device([0, 1]))
+
+
+def test_rows_that_a_copy_would_convert_or_broadcast_are_refused() -> None:
+    store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
+    row = on_device([0])
+    other_dtype = torch.ones(1, ROW_DIM, dtype=torch.float16, device=DEVICE)
+    other_width = torch.ones(1, 1, dtype=DTYPE, device=DEVICE)
+
+    for unlike_the_table in (other_dtype, other_width):
+        with expect.assertRaisesRegex(AssertionError, "not the table's"):
+            store.commit(row, unlike_the_table)
+        with expect.assertRaisesRegex(AssertionError, "not the table's"):
+            store.gather(row, unlike_the_table)
 
 
 def test_new_rows_fill_the_gpu_tier_before_the_host_tier() -> None:
