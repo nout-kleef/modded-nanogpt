@@ -1,24 +1,188 @@
-"""Which rows of a table are still needed, for a store that keeps only those (the n-gram table,
-ngram_table.py, is 121 GiB: more than one GPU and its host hold together).
+"""An exact, memory-bounded store for a table too large to hold: it keeps only the
+live rows.
 
-The table changes only at its update events, and the event that closes a cycle changes only the rows
-that cycle read. So a row is observable only up to its last read, and the cycle of that last read is
-all a store needs to know to drop the row in time.
+Why: the n-gram table (ngram_table.py) is 121 GiB, which upstream shards over 8 GPUs;
+one GPU and its host cannot hold it. But the table starts as zeros, changes only at its
+update events, and the event that closes a cycle changes only the rows that cycle read.
+So a row's value needs storing only while the row is live: from its first update until
+its last read.
+
+Contract:
+  - gather(rows) returns the open cycle's rows as the full table would hold them: the
+    bits last committed, zeros for a row never committed. A row whose last read was an
+    earlier cycle raises DeadRowError.
+  - commit(rows, values) closes the open cycle: `rows` are the distinct rows it read,
+    `values` what its update event left in them. A row read again later keeps or takes
+    a slot; a row at its last read gives its slot back.
+  - A commit that needs more than gpu_slots + host_slots slots raises CapacityError.
+    Nothing is ever spilled, evicted or approximated.
+
+Exactness: rows are copied, never converted, so a stored row comes back bit for bit. A
+row without a slot was either never committed, and still is the zeros it was initialised
+to, or was dropped by the commit of its last-read cycle, after which every read of it
+raises.
+
+Tiers: a new row takes a GPU slot while one is free, else a host slot, and stays there
+until dropped.
 """
 
 from collections.abc import Iterable
 
 import numpy as np
+import torch
+from torch import Tensor
 
 NEVER_READ = -1
+NOT_STORED = -1
+
+
+class DeadRowError(RuntimeError):
+    pass
+
+
+class CapacityError(RuntimeError):
+    pass
 
 
 def last_read_cycles(
     num_rows: int, rows_read_per_cycle: Iterable[np.ndarray]
 ) -> np.ndarray:
-    """Per row, the last cycle that reads it. Cycles are numbered in iteration order; everything read
-    after the last update event (trailing steps, validation) is one final pseudo-cycle."""
+    """Per row, the last cycle that reads it. Cycles are numbered in iteration order;
+    everything read after the last update event (trailing steps, validation) is one
+    final pseudo-cycle."""
     last_read = np.full(num_rows, NEVER_READ, dtype=np.int16)
     for cycle, rows in enumerate(rows_read_per_cycle):
         last_read[rows] = cycle
     return last_read
+
+
+class Tier:
+    """Row slots [first_slot, first_slot + num_slots) on one device, and which of them
+    are free."""
+
+    def __init__(
+        self,
+        first_slot: int,
+        num_slots: int,
+        row_dim: int,
+        dtype: torch.dtype,
+        arena_device: torch.device,
+        index_device: torch.device,
+    ):
+        self.first_slot = first_slot
+        self.num_slots = num_slots
+        self.arena = torch.empty(num_slots, row_dim, dtype=dtype, device=arena_device)
+        # A stack: the slots freed last are reused first, so the arena pages ever
+        # touched are those of the tier's peak use, not of its capacity.
+        self.free_slots = torch.arange(
+            first_slot, first_slot + num_slots, dtype=torch.int32, device=index_device
+        )
+        self.num_free = num_slots
+        self.peak_slots_in_use = 0
+
+    @property
+    def slots_in_use(self) -> int:
+        return self.num_slots - self.num_free
+
+    def holds(self, slots: Tensor) -> Tensor:
+        return (slots >= self.first_slot) & (slots < self.first_slot + self.num_slots)
+
+    def take(self, count: int) -> Tensor:
+        self.num_free -= count
+        self.peak_slots_in_use = max(self.peak_slots_in_use, self.slots_in_use)
+        return self.free_slots[self.num_free : self.num_free + count]
+
+    def release(self, slots: Tensor) -> None:
+        self.free_slots[self.num_free : self.num_free + slots.numel()] = slots
+        self.num_free += slots.numel()
+
+    def read(self, slots: Tensor, out: Tensor) -> None:
+        positions = self.holds(slots).nonzero().squeeze(1)
+        out[positions] = self.arena[self._arena_rows(slots[positions])].to(out.device)
+
+    def write(self, slots: Tensor, values: Tensor) -> None:
+        positions = self.holds(slots).nonzero().squeeze(1)
+        self.arena[self._arena_rows(slots[positions])] = values[positions].to(
+            self.arena.device
+        )
+
+    def _arena_rows(self, slots: Tensor) -> Tensor:
+        return (slots - self.first_slot).to(self.arena.device)
+
+
+class LiveRowStore:
+    def __init__(
+        self,
+        last_read_cycle: np.ndarray,
+        row_dim: int,
+        dtype: torch.dtype,
+        gpu_slots: int,
+        host_slots: int,
+        device: torch.device,
+    ):
+        self.last_read_cycle = torch.from_numpy(last_read_cycle).to(device)
+        self.slot_of_row = torch.full_like(
+            self.last_read_cycle, NOT_STORED, dtype=torch.int32
+        )
+        self.gpu_tier = Tier(0, gpu_slots, row_dim, dtype, device, device)
+        self.host_tier = Tier(
+            gpu_slots, host_slots, row_dim, dtype, torch.device("cpu"), device
+        )
+        self.tiers = (self.gpu_tier, self.host_tier)
+        self.open_cycle = 0
+
+    @property
+    def live_rows(self) -> int:
+        return sum(tier.slots_in_use for tier in self.tiers)
+
+    def gather(self, rows: Tensor) -> Tensor:
+        self._require_not_dead(rows)
+        slots = self.slot_of_row[rows]
+        values = self.gpu_tier.arena.new_zeros(
+            rows.numel(), self.gpu_tier.arena.shape[1]
+        )
+        for tier in self.tiers:
+            tier.read(slots, values)
+        return values
+
+    def commit(self, rows: Tensor, values: Tensor) -> None:
+        read_again = self.last_read_cycle[rows] > self.open_cycle
+        stored = self.slot_of_row[rows] != NOT_STORED
+        self._release_slots(rows[stored & ~read_again])
+        self._assign_slots(rows[read_again & ~stored])
+        slots = self.slot_of_row[rows]
+        for tier in self.tiers:
+            tier.write(slots, values)
+        self.open_cycle += 1
+
+    def _require_not_dead(self, rows: Tensor) -> None:
+        dead = rows[self.last_read_cycle[rows] < self.open_cycle]
+        if dead.numel():
+            raise DeadRowError(
+                f"cycle {self.open_cycle} reads {dead.numel()} rows after their last "
+                f"read, such as row {dead[0].item()}"
+            )
+
+    def _release_slots(self, rows: Tensor) -> None:
+        slots = self.slot_of_row[rows]
+        for tier in self.tiers:
+            tier.release(slots[tier.holds(slots)])
+        self.slot_of_row[rows] = NOT_STORED
+
+    def _assign_slots(self, rows: Tensor) -> None:
+        free = sum(tier.num_free for tier in self.tiers)
+        if rows.numel() > free:
+            raise CapacityError(
+                f"the commit of cycle {self.open_cycle} leaves "
+                f"{self.live_rows + rows.numel()} live rows: more than "
+                f"{self.gpu_tier.num_slots} GPU slots and "
+                f"{self.host_tier.num_slots} host slots"
+            )
+        self.slot_of_row[rows] = torch.cat(self._take_slots(rows.numel()))
+
+    def _take_slots(self, count: int) -> list[Tensor]:
+        taken = []
+        for tier in self.tiers:
+            taken.append(tier.take(min(count, tier.num_free)))
+            count -= taken[-1].numel()
+        return taken
