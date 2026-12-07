@@ -243,12 +243,13 @@ class Stopwatch:
         )
         return result
 
-    def summary(self) -> dict[str, float]:
+    def summary(self) -> dict[str, object]:
         return {
             "calls": len(self.seconds),
             "total_seconds": sum(self.seconds),
             "mean_seconds": sum(self.seconds) / len(self.seconds),
             "max_seconds": max(self.seconds),
+            "seconds": self.seconds,
             "peak_extra_gpu_gib": self.peak_extra_gpu_bytes / GIB,
         }
 
