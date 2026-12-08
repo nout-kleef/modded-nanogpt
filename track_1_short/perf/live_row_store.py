@@ -10,11 +10,13 @@ its last read.
 Contract (row ids are integer tensors on the GPU):
   - gather(rows, out) writes the open cycle's rows into `out` ([len(rows), row_dim],
     on the GPU) as the full table would hold them: the bits last committed, zeros for
-    a row never committed. A row whose last read was an earlier cycle raises
-    DeadRowError.
-  - commit(rows, values) closes the open cycle: `rows` are the distinct rows it read,
-    `values` what its update event left in them. A row read again later keeps or takes
-    a slot; a row at its last read gives its slot back.
+    a row never committed. A row whose last read was an earlier cycle, or that the
+    schedule never reads, raises DeadRowError.
+  - commit(cycle, rows, values) closes the open cycle, which `cycle` must name:
+    `rows` are the distinct rows it read, `values` what its update event left in
+    them. A row read again later keeps or takes a slot; a row at its last read gives
+    its slot back. Slots are freed nowhere else, so `rows` must hold every row whose
+    last read is this cycle.
   - A commit that needs more than gpu_slots + host_slots slots raises CapacityError.
     Nothing is ever spilled, evicted or approximated.
 
@@ -139,6 +141,7 @@ class LiveRowStore:
         device: torch.device,
     ):
         self.last_read_cycle = torch.from_numpy(last_read_cycle).to(device)
+        self.rows_last_read_in = np.bincount(last_read_cycle - NEVER_READ)
         self.slot_of_row = torch.full_like(
             self.last_read_cycle, NOT_STORED, dtype=torch.int32
         )
@@ -161,8 +164,9 @@ class LiveRowStore:
         for tier in self.tiers:
             tier.read(slots, out)
 
-    def commit(self, rows: Tensor, values: Tensor) -> None:
+    def commit(self, cycle: int, rows: Tensor, values: Tensor) -> None:
         self._require_table_rows(rows, values)
+        self._require_reads_of_open_cycle(cycle, rows)
         read_again = self.last_read_cycle[rows] > self.open_cycle
         stored = self.slot_of_row[rows] != NOT_STORED
         dropped, added = rows[stored & ~read_again], rows[read_again & ~stored]
@@ -180,6 +184,21 @@ class LiveRowStore:
         table_rows = (arena.dtype, (rows.numel(), arena.shape[1]))
         assert (values.dtype, tuple(values.shape)) == table_rows, (
             f"{values.dtype} {tuple(values.shape)} is not {rows.numel()} table rows"
+        )
+
+    def _require_reads_of_open_cycle(self, cycle: int, rows: Tensor) -> None:
+        assert cycle == self.open_cycle, (
+            f"cycle {cycle} is committed while cycle {self.open_cycle} is open"
+        )
+        self._require_not_dead(rows)
+        # Either would go unnoticed: a row id committed twice is given two slots or
+        # frees one twice, and a last read left out keeps its slot for the whole run.
+        assert rows.unique().numel() == rows.numel(), "a row id is committed twice"
+        at_last_read = self.last_read_cycle[rows] == cycle
+        # A slice, as the counts stop at the latest cycle that is any row's last read.
+        last_reads = self.rows_last_read_in[cycle - NEVER_READ :][:1].sum()
+        assert at_last_read.sum() == last_reads, (
+            f"cycle {cycle} does not commit every row whose last read it is"
         )
 
     def _require_not_dead(self, rows: Tensor) -> None:

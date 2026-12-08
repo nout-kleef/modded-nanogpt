@@ -106,7 +106,7 @@ def replay_against_dense_table(
         rows = on_device(cycle_rows)
         assert_same_bits(gathered(store, rows), table[rows])
         table[rows] = random_bit_patterns(rows.numel(), seed=cycle)
-        store.commit(rows, table[rows])
+        store.commit(cycle, rows, table[rows])
         assert store.live_rows == expected_live[cycle]
     for rows in on_device(schedule[-1]).split(7):
         assert_same_bits(gathered(store, rows), table[rows])
@@ -148,9 +148,9 @@ def test_slots_ever_used_stay_within_the_peak_however_large_the_capacity() -> No
         peak_live = max(live_rows_after_each_event(schedule))
         store = store_for(schedule, gpu_slots=0, host_slots=2 * NUM_ROWS)
         slots_used = set()
-        for cycle_rows in schedule[:-1]:
+        for cycle, cycle_rows in enumerate(schedule[:-1]):
             rows = on_device(cycle_rows)
-            store.commit(rows, random_bit_patterns(rows.numel(), seed))
+            store.commit(cycle, rows, random_bit_patterns(rows.numel(), seed))
             slots_used.update(store.slot_of_row[store.slot_of_row >= 0].tolist())
 
         assert len(slots_used) == peak_live
@@ -173,7 +173,7 @@ def assert_round_trip_through_each_tier(values: Tensor) -> None:
     for gpu_slots, host_slots in tier_splits(num_rows):
         store = LiveRowStore(last_read, ROW_DIM, DTYPE, gpu_slots, host_slots, DEVICE)
 
-        store.commit(rows, values)
+        store.commit(0, rows, values)
 
         assert_same_bits(gathered(store, rows), values)
         assert_same_bits(gathered(store, rows.flip(0)), values.flip(0))
@@ -213,12 +213,14 @@ def test_row_committed_once_is_served_in_the_final_pseudo_cycle() -> None:
         assert_same_bits(gathered(store, on_device([0])), committed_once)
 
 
-def test_reading_a_row_after_its_last_read_raises() -> None:
+def test_reading_or_committing_a_row_after_its_last_read_raises() -> None:
     schedule = [np.array([0, 1]), np.array([1]), np.array([1])]
     store = store_for(schedule, gpu_slots=1, host_slots=1)
     rows = on_device([0, 1])
-    store.commit(rows, random_bit_patterns(2, seed=0))
+    store.commit(0, rows, random_bit_patterns(2, seed=0))
 
+    with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0$"):
+        store.commit(1, rows, random_bit_patterns(2, seed=1))
     with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0$"):
         gathered(store, rows)
 
@@ -230,6 +232,43 @@ def test_reading_a_row_the_schedule_never_reads_raises() -> None:
         gathered(store, on_device([0, 1]))
 
 
+def test_commit_of_a_cycle_that_is_not_the_open_one_is_refused() -> None:
+    store = store_for([np.array([0])] * 3, gpu_slots=1, host_slots=1)
+
+    with expect.assertRaisesRegex(AssertionError, "cycle 1 .* while cycle 0 is open"):
+        store.commit(1, on_device([0]), random_bit_patterns(1, seed=0))
+
+
+def test_committing_a_row_id_twice_is_refused() -> None:
+    store = store_for([np.array([0, 1])] * 2, gpu_slots=1, host_slots=1)
+
+    with expect.assertRaisesRegex(AssertionError, "committed twice"):
+        store.commit(0, on_device([0, 0]), random_bit_patterns(2, seed=0))
+
+
+def test_commit_that_leaves_out_a_last_read_is_refused() -> None:
+    schedule = [np.array([0, 1]), np.array([1])]
+    store = store_for(schedule, gpu_slots=1, host_slots=1)
+
+    with expect.assertRaisesRegex(AssertionError, "cycle 0 does not commit every"):
+        store.commit(0, on_device([1]), random_bit_patterns(1, seed=0))
+
+
+def test_cycles_that_read_nothing_still_close() -> None:
+    no_rows = np.array([], dtype=np.int64)
+    schedule = [np.array([0]), no_rows, np.array([0]), no_rows, no_rows]
+    store = store_for(schedule, gpu_slots=1, host_slots=0)
+    row, kept = on_device([0]), random_bit_patterns(1, seed=0)
+    store.commit(0, row, kept)
+
+    store.commit(1, on_device(no_rows), random_bit_patterns(0, seed=1))
+
+    assert_same_bits(gathered(store, row), kept)
+    store.commit(2, row, kept)
+    store.commit(3, on_device(no_rows), random_bit_patterns(0, seed=3))
+    assert (store.open_cycle, store.live_rows) == (4, 0)
+
+
 def test_values_that_are_not_one_table_row_per_id_are_refused() -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
     row = on_device([0])
@@ -239,7 +278,7 @@ def test_values_that_are_not_one_table_row_per_id_are_refused() -> None:
 
     for unlike_the_rows in (other_dtype, other_width, other_count):
         with expect.assertRaisesRegex(AssertionError, "is not 1 table rows"):
-            store.commit(row, unlike_the_rows)
+            store.commit(0, row, unlike_the_rows)
         with expect.assertRaisesRegex(AssertionError, "is not 1 table rows"):
             store.gather(row, unlike_the_rows)
 
@@ -249,10 +288,10 @@ def test_commit_refused_for_capacity_changes_nothing() -> None:
     schedule = [np.array([0, 1]), np.array([1, 2, 3, 4]), np.array([0, 2, 3, 4])]
     store = store_for(schedule, gpu_slots=1, host_slots=1)
     kept = random_bit_patterns(2, seed=0)
-    store.commit(on_device(schedule[0]), kept)
+    store.commit(0, on_device(schedule[0]), kept)
 
     with expect.assertRaisesRegex(CapacityError, "cycle 1 leaves 4 live rows"):
-        store.commit(on_device(schedule[1]), random_bit_patterns(4, seed=1))
+        store.commit(1, on_device(schedule[1]), random_bit_patterns(4, seed=1))
 
     assert_same_bits(gathered(store, on_device(schedule[0])), kept)
     assert store.live_rows == 2
@@ -262,8 +301,8 @@ def test_new_rows_fill_the_gpu_tier_before_the_host_tier() -> None:
     schedule = [np.arange(5), np.arange(3, 9), np.arange(3, 9)]
     store = store_for(schedule, gpu_slots=3, host_slots=4)
 
-    store.commit(on_device(schedule[0]), random_bit_patterns(5, seed=0))
+    store.commit(0, on_device(schedule[0]), random_bit_patterns(5, seed=0))
     assert (store.gpu_tier.slots_in_use, store.host_tier.slots_in_use) == (2, 0)
 
-    store.commit(on_device(schedule[1]), random_bit_patterns(6, seed=1))
+    store.commit(1, on_device(schedule[1]), random_bit_patterns(6, seed=1))
     assert (store.gpu_tier.slots_in_use, store.host_tier.slots_in_use) == (3, 3)

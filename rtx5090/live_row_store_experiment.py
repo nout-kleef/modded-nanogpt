@@ -275,7 +275,7 @@ def run(
     live_rows_after_event = []
     for event, host_rows in enumerate(cycles):
         rows = checked_gather(store, written, host_rows, gathers)
-        commits.time(store.commit, rows, written.write(rows, event))
+        commits.time(store.commit, event, rows, written.write(rows, event))
         live_rows_after_event.append(store.live_rows)
         if event % PROGRESS_EVERY_EVENTS == 0:
             log(
