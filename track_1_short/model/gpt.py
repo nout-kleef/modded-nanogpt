@@ -898,7 +898,6 @@ class GPT(nn.Module):
 
     def _quantize_mlp_weights_and_scales(self):
         e4m3_max = torch.finfo(torch.float8_e4m3fn).max
-        e5m2_max = torch.finfo(torch.float8_e5m2).max
         up_weights, down_weights = self.mlp_bank[:, 0], self.mlp_bank[:, 1]
         exact = self.mlp_quantize_calls < FP8_EXACT_SCALE_CALLS
         self.mlp_quantize_calls += 1
@@ -915,8 +914,7 @@ class GPT(nn.Module):
         # Scales derived from them. In-place, so every consumer keeps reading the same tensors.
         torch.mul(self._mlp_up_scales, FP8_MLP_X_SCALE, out=self._mlp_up_dequant)
         torch.mul(self._mlp_down_scales, FP8_GRAD_SCALE, out=self._mlp_dq_bwd)
-        self._refresh_delayed_scale(self._mlp_post_amax, self._mlp_post_scales, FP8_POST_HEADROOM / e4m3_max, 1e-6)
-        self._refresh_delayed_scale(self._mlp_dpre_amax, self._mlp_dpre_scales, FP8_DPRE_HEADROOM / e5m2_max, 1e-12)
+        self.refresh_activation_scales()
 
         # Post-lambda folded into the down-projection scale: slot k folds layer k's post-lambda
         # (bf16-rounded, as the forward uses it); the
@@ -927,6 +925,13 @@ class GPT(nn.Module):
         self._mlp_fold_p[PARALLEL_MLP_SLOT].copy_(post_lambdas[PARALLEL_MLP_LAYER])
         torch.mul(self._mlp_down_scales, self._mlp_fold_p, out=self._mlp_down_scales_folded)
         torch.mul(self._mlp_dq_bwd, self._mlp_fold_p, out=self._mlp_dq_bwd_folded)
+
+    def refresh_activation_scales(self):
+        """The delayed scales of relu(pre)^2 and dpre, from the maxima the last training step recorded."""
+        e4m3_max = torch.finfo(torch.float8_e4m3fn).max
+        e5m2_max = torch.finfo(torch.float8_e5m2).max
+        self._refresh_delayed_scale(self._mlp_post_amax, self._mlp_post_scales, FP8_POST_HEADROOM / e4m3_max, 1e-6)
+        self._refresh_delayed_scale(self._mlp_dpre_amax, self._mlp_dpre_scales, FP8_DPRE_HEADROOM / e5m2_max, 1e-12)
 
     def rearm_fp8_bootstrap(self):
         """After the post-warmup weight reset: restart the exact-scale calls and drop the warmup's delayed amaxes."""

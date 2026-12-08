@@ -146,6 +146,30 @@ def adam_beta2_and_wd_mul(step: int) -> tuple[float, float]:
     return NGRAM_ADAM_BETA2, NGRAM_WD_MUL
 
 
+@torch.no_grad()
+def owner_adam_event(shard: Tensor, exp_avg_sq: Tensor, last_event: Tensor, beta2_history: Tensor, entry_of_row: Tensor,
+                     own_rows: Tensor, own_grad: Tensor, asked_rows: Tensor, received: Tensor, *, event: int,
+                     step: int, lr: float, weight_decay: float, eps: float, world_size: int):
+    """One owner's Adam event `event` on the rows of `shard` its cycle touched: `own_rows` with the gradient
+    it summed itself, `asked_rows` with what the peers sent (rows local to `shard`; a row appears once per
+    rank that read it)."""
+    entries = torch.cat([own_rows, asked_rows])
+    beta2, wd_mul = adam_beta2_and_wd_mul(step)
+    lr = lr * NGRAM_LR_MUL
+    # Before the update reads it; a fill, not an H2D, so there is no pinned buffer to race.
+    beta2_history[event].fill_(beta2)
+    # One merge slot per entry: each row's gradient lands in its claimed entry's slot.
+    claim_rows(entries, entry_of_row)
+    grad = torch.zeros(entries.numel(), NGRAM_DIM, dtype=GRAD_MERGE_DTYPE, device=shard.device)
+    scatter_add_rows(own_grad, own_rows, grad, row_map=entry_of_row)
+    scatter_add_rows(received, asked_rows, grad, row_map=entry_of_row)
+    adam_rows_(shard, exp_avg_sq, last_event, beta2_history, grad, entries, entry_of_row,
+               event, beta2=beta2, eps=eps,
+               step_size=lr * (1 - beta2 ** event) ** 0.5,  # beta1 = 0: no first-moment bias
+               decay=lr * lr * weight_decay * wd_mul,
+               grad_mul=1 / world_size, sq_mul=(1 - beta2) / world_size ** 2)
+
+
 # -----------------------------------------------------------------------------
 # The table
 
@@ -328,26 +352,11 @@ class NgramTable:
         self.grads_in_flight = None
         work.wait()
         pull = self.live
-        own_rows = pull.want[pull.lo:pull.hi] - self.first_row
-        asked_rows = pull.asked - self.first_row
-        entries = torch.cat([own_rows, asked_rows])
-
-        beta2, wd_mul = adam_beta2_and_wd_mul(step)
-        lr = lr * NGRAM_LR_MUL
         self.adam_events += 1
-        event = self.adam_events
-        # Before the update reads it; a fill, not an H2D, so there is no pinned buffer to race.
-        self.beta2_history[event].fill_(beta2)
-        # One merge slot per entry: each row's gradient lands in its claimed entry's slot.
-        claim_rows(entries, self.entry_of_row)
-        grad = torch.zeros(entries.numel(), NGRAM_DIM, dtype=GRAD_MERGE_DTYPE, device=self.device)
-        scatter_add_rows(own_grad, own_rows, grad, row_map=self.entry_of_row)
-        scatter_add_rows(received, asked_rows, grad, row_map=self.entry_of_row)
-        adam_rows_(self.shard, self.exp_avg_sq, self.last_event, self.beta2_history, grad, entries, self.entry_of_row,
-                   event, beta2=beta2, eps=eps,
-                   step_size=lr * (1 - beta2 ** event) ** 0.5,  # beta1 = 0: no first-moment bias
-                   decay=lr * lr * weight_decay * wd_mul,
-                   grad_mul=1 / self.world_size, sq_mul=(1 - beta2) / self.world_size ** 2)
+        owner_adam_event(self.shard, self.exp_avg_sq, self.last_event, self.beta2_history, self.entry_of_row,
+                         pull.want[pull.lo:pull.hi] - self.first_row, own_grad, pull.asked - self.first_row, received,
+                         event=self.adam_events, step=step, lr=lr, weight_decay=weight_decay, eps=eps,
+                         world_size=self.world_size)
 
     @torch.no_grad()
     def bring_current(self, pull: RowPull):
