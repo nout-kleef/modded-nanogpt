@@ -34,6 +34,7 @@ from track_1_short.config import (
     WS_POST_YARN_EXT,
     Hyperparameters,
 )
+from track_1_short.distributed import WORLD_SIZE
 from track_1_short.ngram_table import (
     NGRAM_DIM,
     NGRAM_VOCAB_SIZE,
@@ -43,7 +44,6 @@ from track_1_short.ngram_table import (
 from track_1_short.perf.live_row_store import LiveRowStore, last_read_cycles
 from track_1_short.schedule import TrainingSchedule
 
-WORLD_SIZE = 8
 DEVICE = torch.device("cuda")
 NEVER_WRITTEN = -1
 # A pattern's columns cycle through the four 16-bit words of row + table rows * event.
@@ -208,6 +208,12 @@ class WrittenRows:
         bits *= (written_in != NEVER_WRITTEN)[:, None]
         return bits
 
+    def live_rows(self, last_read_cycle: Tensor, event: int) -> int:
+        """Rows written by now and read again later: the store's count, without its
+        slots."""
+        written = self.written_in != NEVER_WRITTEN
+        return int((written & (last_read_cycle > event)).count_nonzero())
+
     def write(self, rows: Tensor, event: int) -> Tensor:
         self.written_in[rows] = event
         return pattern_bits(rows, torch.full_like(rows, event)).view(torch.bfloat16)
@@ -258,7 +264,8 @@ def checked_gather(
     store: LiveRowStore, written: WrittenRows, host_rows: np.ndarray, watch: Stopwatch
 ) -> Tensor:
     rows = torch.from_numpy(host_rows).to(DEVICE)
-    values = torch.empty(rows.numel(), NGRAM_DIM, dtype=torch.bfloat16, device=DEVICE)
+    # Not empty memory, which is often zeros already: the store must clear the buffer.
+    values = torch.ones(rows.numel(), NGRAM_DIM, dtype=torch.bfloat16, device=DEVICE)
     watch.time(store.gather, rows, values)
     if not torch.equal(values.view(torch.int16), written.expected_bits(rows)):
         raise AssertionError(f"a gather of cycle {store.open_cycle} has wrong bits")
@@ -276,7 +283,9 @@ def run(
     for event, host_rows in enumerate(cycles):
         rows = checked_gather(store, written, host_rows, gathers)
         commits.time(store.commit, event, rows, written.write(rows, event))
-        live_rows_after_event.append(store.live_rows)
+        live_rows_after_event.append(written.live_rows(store.last_read_cycle, event))
+        if store.live_rows != live_rows_after_event[-1]:
+            raise AssertionError(f"event {event} leaves {store.live_rows} rows stored")
         if event % PROGRESS_EVERY_EVENTS == 0:
             log(
                 f"event {event}: {store.live_rows:,} live rows, "
