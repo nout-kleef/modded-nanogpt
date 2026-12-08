@@ -1,7 +1,5 @@
-import os
-from unittest import TestCase
-
 import numpy as np
+import pytest
 import torch
 from torch import Tensor
 
@@ -14,15 +12,12 @@ from track_1_short.perf.live_row_store import (
     last_read_cycles,
 )
 
-DEVICE = torch.device(os.environ.get("LIVE_ROW_STORE_DEVICE", "cpu"))
+DEVICE = torch.device("cpu")
 DTYPE = torch.bfloat16
 ROW_DIM = 8
 NUM_ROWS = 300
 RANDOM_SCHEDULES = 20
 ID_DTYPES = (torch.int32, torch.int64)
-# Standard library only, no pytest: these functions also run in the GPU image, which
-# has none.
-expect = TestCase()
 
 
 def random_schedule(seed: int) -> list[np.ndarray]:
@@ -141,7 +136,7 @@ def test_one_slot_too_few_raises_at_the_peak() -> None:
         live = live_rows_after_each_event(schedule)
         peak = f"cycle {int(np.argmax(live))} leaves {max(live)} live rows"
         for gpu_slots, host_slots in tier_splits(max(live) - 1):
-            with expect.assertRaisesRegex(CapacityError, peak):
+            with pytest.raises(CapacityError, match=peak):
                 replay_against_dense_table(schedule, gpu_slots, host_slots)
 
 
@@ -231,14 +226,14 @@ def test_reading_a_row_after_its_last_read_raises() -> None:
     rows = on_device([0, 1])
     store.commit(0, rows, random_bit_patterns(2, seed=0))
 
-    with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0$"):
+    with pytest.raises(DeadRowError, match="cycle 1 reads 1 rows .* row 0$"):
         gathered(store, rows)
 
 
 def test_reading_a_row_the_schedule_never_reads_raises() -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
 
-    with expect.assertRaisesRegex(DeadRowError, "cycle 0 reads 1 rows .* row 1$"):
+    with pytest.raises(DeadRowError, match="cycle 0 reads 1 rows .* row 1$"):
         gathered(store, on_device([0, 1]))
 
 
@@ -264,7 +259,7 @@ def test_gather_into_anything_but_one_table_row_per_id_is_refused() -> None:
     other_count = torch.ones(2, ROW_DIM, dtype=DTYPE, device=DEVICE)
 
     for unlike_the_rows in (other_dtype, other_width, other_count):
-        with expect.assertRaisesRegex(ValueError, "is not 1 table rows"):
+        with pytest.raises(ValueError, match="is not 1 table rows"):
             store.gather(on_device([0]), unlike_the_rows)
 
 
@@ -288,7 +283,7 @@ def test_refused_commit_changes_nothing() -> None:
     store.commit(0, on_device(schedule[0]), kept)
 
     for cycle, rows, values, error, message in refused_commits_of_cycle_1:
-        with expect.assertRaisesRegex(error, message):
+        with pytest.raises(error, match=message):
             store.commit(cycle, on_device(rows), values)
 
         assert_same_bits(gathered(store, on_device([0, 1])), kept[:2])
