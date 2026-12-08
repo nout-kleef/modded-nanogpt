@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 import torch
@@ -16,8 +18,29 @@ DEVICE = torch.device("cpu")
 DTYPE = torch.bfloat16
 ROW_DIM = 8
 NUM_ROWS = 300
-RANDOM_SCHEDULES = 20
 ID_DTYPES = (torch.int32, torch.int64)
+
+# (gpu_slots, host_slots) for the slots a store may use in all.
+TierSplit = Callable[[int], tuple[int, int]]
+
+
+def gpu_tier_only(slots: int) -> tuple[int, int]:
+    return slots, 0
+
+
+def host_tier_only(slots: int) -> tuple[int, int]:
+    return 0, slots
+
+
+def overflowing_into_the_host_tier(slots: int) -> tuple[int, int]:
+    return slots // 2, slots - slots // 2
+
+
+each_random_schedule = pytest.mark.parametrize("seed", range(20))
+each_single_tier = pytest.mark.parametrize("split", [gpu_tier_only, host_tier_only])
+each_tier_split = pytest.mark.parametrize(
+    "split", [gpu_tier_only, host_tier_only, overflowing_into_the_host_tier]
+)
 
 
 def random_schedule(seed: int) -> list[np.ndarray]:
@@ -41,12 +64,6 @@ def live_rows_after_each_event(schedule: list[np.ndarray]) -> list[int]:
     return live
 
 
-def tier_splits(slots: int) -> list[tuple[int, int]]:
-    """(gpu_slots, host_slots): each tier alone, then both, with rows overflowing into
-    the host tier."""
-    return [(slots, 0), (0, slots), (slots // 2, slots - slots // 2)]
-
-
 def store_for(
     schedule: list[np.ndarray], gpu_slots: int, host_slots: int
 ) -> LiveRowStore:
@@ -62,6 +79,10 @@ def store_for(
 
 def on_device(rows: list[int] | np.ndarray) -> Tensor:
     return torch.as_tensor(rows, dtype=torch.int32, device=DEVICE)
+
+
+def ones(num_rows: int, row_dim: int = ROW_DIM, dtype: torch.dtype = DTYPE) -> Tensor:
+    return torch.ones(num_rows, row_dim, dtype=dtype, device=DEVICE)
 
 
 def random_bit_patterns(num_rows: int, seed: int) -> Tensor:
@@ -83,7 +104,7 @@ def bits(values: Tensor) -> Tensor:
 def gathered(store: LiveRowStore, rows: Tensor) -> Tensor:
     """Through the head of a larger cache, as the trainer gathers a cycle's rows."""
     # Not empty memory, which is often zeros already: the store must clear the buffer.
-    cache = torch.ones(rows.numel() + 1, ROW_DIM, dtype=DTYPE, device=DEVICE)
+    cache = ones(rows.numel() + 1)
     store.gather(rows, cache[:-1])
     assert (cache[-1] == 1).all()
     return cache[:-1]
@@ -119,39 +140,45 @@ def test_last_read_cycle_is_the_latest_cycle_that_reads_the_row() -> None:
     assert last_read.tolist() == [2, 1, 0, NEVER_READ, 2, NEVER_READ]
 
 
-def test_every_gather_matches_a_dense_table_with_no_slot_to_spare() -> None:
-    for seed in range(RANDOM_SCHEDULES):
-        schedule = random_schedule(seed)
-        peak_live = max(live_rows_after_each_event(schedule))
-        for gpu_slots, host_slots in tier_splits(peak_live):
-            store = replay_against_dense_table(schedule, gpu_slots, host_slots)
+@each_random_schedule
+@each_tier_split
+def test_every_gather_matches_a_dense_table_with_no_slot_to_spare(
+    seed: int, split: TierSplit
+) -> None:
+    schedule = random_schedule(seed)
+    gpu_slots, host_slots = split(max(live_rows_after_each_event(schedule)))
 
-            assert store.gpu_tier.peak_slots_in_use == gpu_slots
-            assert store.host_tier.peak_slots_in_use == host_slots
+    store = replay_against_dense_table(schedule, gpu_slots, host_slots)
 
-
-def test_one_slot_too_few_raises_at_the_peak() -> None:
-    for seed in range(RANDOM_SCHEDULES):
-        schedule = random_schedule(seed)
-        live = live_rows_after_each_event(schedule)
-        peak = f"cycle {int(np.argmax(live))} leaves {max(live)} live rows"
-        for gpu_slots, host_slots in tier_splits(max(live) - 1):
-            with pytest.raises(CapacityError, match=peak):
-                replay_against_dense_table(schedule, gpu_slots, host_slots)
+    assert store.gpu_tier.peak_slots_in_use == gpu_slots
+    assert store.host_tier.peak_slots_in_use == host_slots
 
 
-def test_slots_ever_used_stay_within_the_peak_however_large_the_capacity() -> None:
-    for seed in range(RANDOM_SCHEDULES):
-        schedule = random_schedule(seed)
-        peak_live = max(live_rows_after_each_event(schedule))
-        store = store_for(schedule, gpu_slots=0, host_slots=2 * NUM_ROWS)
-        slots_used = set()
-        for cycle, cycle_rows in enumerate(schedule[:-1]):
-            rows = on_device(cycle_rows)
-            store.commit(cycle, rows, random_bit_patterns(rows.numel(), seed))
-            slots_used.update(store.slot_of_row[store.slot_of_row >= 0].tolist())
+@each_random_schedule
+@each_tier_split
+def test_one_slot_too_few_raises_at_the_peak(seed: int, split: TierSplit) -> None:
+    schedule = random_schedule(seed)
+    live = live_rows_after_each_event(schedule)
+    peak = f"cycle {int(np.argmax(live))} leaves {max(live)} live rows"
 
-        assert len(slots_used) == store.host_tier.peak_slots_in_use == peak_live
+    with pytest.raises(CapacityError, match=peak):
+        replay_against_dense_table(schedule, *split(max(live) - 1))
+
+
+@each_random_schedule
+def test_slots_ever_used_stay_within_the_peak_however_large_the_capacity(
+    seed: int,
+) -> None:
+    schedule = random_schedule(seed)
+    peak_live = max(live_rows_after_each_event(schedule))
+    store = store_for(schedule, gpu_slots=0, host_slots=2 * NUM_ROWS)
+    slots_used = set()
+    for cycle, cycle_rows in enumerate(schedule[:-1]):
+        rows = on_device(cycle_rows)
+        store.commit(cycle, rows, random_bit_patterns(rows.numel(), seed))
+        slots_used.update(store.slot_of_row[store.slot_of_row >= 0].tolist())
+
+    assert len(slots_used) == store.host_tier.peak_slots_in_use == peak_live
 
 
 def test_store_keeps_its_own_copy_of_the_schedule() -> None:
@@ -173,51 +200,56 @@ def test_rows_never_committed_read_as_zeros() -> None:
     assert not bits(values).any()
 
 
-def assert_round_trip_through_each_tier(values: Tensor) -> None:
+def assert_round_trip(values: Tensor, split: TierSplit) -> None:
     num_rows = values.shape[0]
     rows = on_device(np.arange(num_rows))
     last_read = last_read_cycles(num_rows, [np.arange(num_rows)] * 2)
-    for gpu_slots, host_slots in tier_splits(num_rows):
-        store = LiveRowStore(last_read, ROW_DIM, DTYPE, gpu_slots, host_slots, DEVICE)
+    store = LiveRowStore(last_read, ROW_DIM, DTYPE, *split(num_rows), DEVICE)
 
-        store.commit(0, rows, values)
+    store.commit(0, rows, values)
 
-        assert_same_bits(gathered(store, rows), values)
-        assert_same_bits(gathered(store, rows.flip(0)), values.flip(0))
+    assert_same_bits(gathered(store, rows), values)
+    assert_same_bits(gathered(store, rows.flip(0)), values.flip(0))
 
 
-def test_every_bit_pattern_round_trips_through_each_tier() -> None:
+@each_tier_split
+def test_every_bit_pattern_round_trips(split: TierSplit) -> None:
     every_pattern = torch.arange(-(2**15), 2**15, dtype=torch.int16, device=DEVICE)
 
-    assert_round_trip_through_each_tier(every_pattern.view(-1, ROW_DIM).view(DTYPE))
+    assert_round_trip(every_pattern.view(-1, ROW_DIM).view(DTYPE), split)
 
 
-def test_more_rows_than_the_staging_buffer_round_trip_through_each_tier() -> None:
+@each_tier_split
+def test_more_rows_than_the_staging_buffer_round_trip(split: TierSplit) -> None:
     two_full_chunks_and_a_partial_one = 2 * STAGING_ROWS + 300
 
-    assert_round_trip_through_each_tier(
-        random_bit_patterns(two_full_chunks_and_a_partial_one, seed=0)
+    assert_round_trip(
+        random_bit_patterns(two_full_chunks_and_a_partial_one, seed=0), split
     )
 
 
-def test_slot_is_reused_once_the_last_read_has_passed() -> None:
+@each_single_tier
+def test_slot_is_reused_once_the_last_read_has_passed(split: TierSplit) -> None:
     # Cycle c reads rows c and c + 1: only row c + 1 outlives the event, so one slot
     # is enough.
     schedule = [np.array([cycle, cycle + 1]) for cycle in range(NUM_ROWS - 1)]
-    for gpu_slots, host_slots in ((1, 0), (0, 1)):
-        store = replay_against_dense_table(schedule, gpu_slots, host_slots)
 
-        assert store.live_rows == 1
+    store = replay_against_dense_table(schedule, *split(1))
+
+    assert store.live_rows == 1
 
 
-def test_row_committed_once_is_served_in_the_final_pseudo_cycle() -> None:
+@each_single_tier
+def test_row_committed_once_is_served_in_the_final_pseudo_cycle(
+    split: TierSplit,
+) -> None:
     churn = [np.array([cycle, cycle + 1]) for cycle in range(1, 50)]
     schedule = [np.array([0]), *churn, np.array([0])]
     committed_once = random_bit_patterns(1, seed=0)
-    for gpu_slots, host_slots in ((2, 0), (0, 2)):
-        store = replay_against_dense_table(schedule, gpu_slots, host_slots)
 
-        assert_same_bits(gathered(store, on_device([0])), committed_once)
+    store = replay_against_dense_table(schedule, *split(2))
+
+    assert_same_bits(gathered(store, on_device([0])), committed_once)
 
 
 def test_reading_a_row_after_its_last_read_raises() -> None:
@@ -252,42 +284,59 @@ def test_cycles_that_read_nothing_still_close() -> None:
     assert (store.open_cycle, store.live_rows) == (4, 0)
 
 
-def test_gather_into_anything_but_one_table_row_per_id_is_refused() -> None:
+@pytest.mark.parametrize(
+    "unlike_the_row",
+    [
+        pytest.param(ones(1, dtype=torch.float16), id="other dtype"),
+        pytest.param(ones(1, row_dim=1), id="other width"),
+        pytest.param(ones(2), id="other count"),
+    ],
+)
+def test_gather_into_anything_but_one_table_row_per_id_is_refused(
+    unlike_the_row: Tensor,
+) -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
-    other_dtype = torch.ones(1, ROW_DIM, dtype=torch.float16, device=DEVICE)
-    other_width = torch.ones(1, 1, dtype=DTYPE, device=DEVICE)
-    other_count = torch.ones(2, ROW_DIM, dtype=DTYPE, device=DEVICE)
 
-    for unlike_the_rows in (other_dtype, other_width, other_count):
-        with pytest.raises(ValueError, match="is not 1 table rows"):
-            store.gather(on_device([0]), unlike_the_rows)
+    with pytest.raises(ValueError, match="is not 1 table rows"):
+        store.gather(on_device([0]), unlike_the_row)
 
 
-def test_refused_commit_changes_nothing() -> None:
+NOT_2_ROWS = "is not 2 table rows"
+REFUSED_COMMITS_OF_CYCLE_1 = {
+    "another cycle": (2, [1, 2], ones(2), ValueError, "cycle 1 is open"),
+    "other dtype": (1, [1, 2], ones(2, dtype=torch.float16), ValueError, NOT_2_ROWS),
+    "other width": (1, [1, 2], ones(2, row_dim=1), ValueError, NOT_2_ROWS),
+    "other count": (1, [1, 2], ones(3), ValueError, NOT_2_ROWS),
+    "dead row": (1, [1, 2, 3], ones(3), DeadRowError, "row 3$"),
+    "row twice": (1, [1, 1, 2], ones(3), ValueError, "committed twice"),
+    "last read left out": (1, [2], ones(1), ValueError, "every row whose last"),
+    "over capacity": (1, [1, 2, 4, 5], ones(4), CapacityError, "4 live rows"),
+}
+
+
+@pytest.mark.parametrize(
+    ("cycle", "rows", "values", "error", "message"),
+    REFUSED_COMMITS_OF_CYCLE_1.values(),
+    ids=REFUSED_COMMITS_OF_CYCLE_1.keys(),
+)
+def test_refused_commit_changes_nothing(
+    cycle: int,
+    rows: list[int],
+    values: Tensor,
+    error: type[Exception],
+    message: str,
+) -> None:
     # Last reads: row 3 in cycle 0, row 1 in cycle 1, the others after the last event.
     schedule = [np.array([0, 1, 3]), np.array([1, 2, 4, 5]), np.array([0, 2, 4, 5])]
-    other_dtype = torch.ones(2, ROW_DIM, dtype=torch.float16, device=DEVICE)
-    other_width = torch.ones(2, 1, dtype=DTYPE, device=DEVICE)
-    refused_commits_of_cycle_1 = (
-        (2, [1, 2], random_bit_patterns(2, seed=1), ValueError, "cycle 1 is open"),
-        (1, [1, 2], other_dtype, ValueError, "is not 2 table rows"),
-        (1, [1, 2], other_width, ValueError, "is not 2 table rows"),
-        (1, [1, 2], random_bit_patterns(3, seed=1), ValueError, "is not 2 table rows"),
-        (1, [1, 2, 3], random_bit_patterns(3, seed=1), DeadRowError, "row 3$"),
-        (1, [1, 1, 2], random_bit_patterns(3, seed=1), ValueError, "committed twice"),
-        (1, [2], random_bit_patterns(1, seed=1), ValueError, "every row whose last"),
-        (1, [1, 2, 4, 5], random_bit_patterns(4, seed=1), CapacityError, "4 live rows"),
-    )
     store = store_for(schedule, gpu_slots=1, host_slots=1)
     kept = random_bit_patterns(3, seed=0)
     store.commit(0, on_device(schedule[0]), kept)
 
-    for cycle, rows, values, error, message in refused_commits_of_cycle_1:
-        with pytest.raises(error, match=message):
-            store.commit(cycle, on_device(rows), values)
+    with pytest.raises(error, match=message):
+        store.commit(cycle, on_device(rows), values)
 
-        assert_same_bits(gathered(store, on_device([0, 1])), kept[:2])
-        assert (store.open_cycle, store.live_rows) == (1, 2)
+    assert_same_bits(gathered(store, on_device([0, 1])), kept[:2])
+    assert (store.open_cycle, store.live_rows) == (1, 2)
 
 
 def test_new_rows_fill_the_gpu_tier_before_the_host_tier() -> None:
