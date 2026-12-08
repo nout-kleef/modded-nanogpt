@@ -19,6 +19,7 @@ DTYPE = torch.bfloat16
 ROW_DIM = 8
 NUM_ROWS = 300
 RANDOM_SCHEDULES = 20
+ID_DTYPES = (torch.int32, torch.int64)
 # Standard library only, no pytest: these functions also run in the GPU image, which
 # has none.
 expect = TestCase()
@@ -105,7 +106,7 @@ def replay_against_dense_table(
     table = torch.zeros(NUM_ROWS, ROW_DIM, dtype=DTYPE, device=DEVICE)
     expected_live = live_rows_after_each_event(schedule)
     for cycle, cycle_rows in enumerate(schedule[:-1]):
-        rows = on_device(cycle_rows)
+        rows = on_device(cycle_rows).to(ID_DTYPES[cycle % 2])
         assert_same_bits(gathered(store, rows), table[rows])
         table[rows] = random_bit_patterns(rows.numel(), seed=cycle)
         store.commit(cycle, rows, table[rows])
@@ -155,7 +156,7 @@ def test_slots_ever_used_stay_within_the_peak_however_large_the_capacity() -> No
             store.commit(cycle, rows, random_bit_patterns(rows.numel(), seed))
             slots_used.update(store.slot_of_row[store.slot_of_row >= 0].tolist())
 
-        assert len(slots_used) == peak_live
+        assert len(slots_used) == store.host_tier.peak_slots_in_use == peak_live
 
 
 def test_store_keeps_its_own_copy_of_the_schedule() -> None:
@@ -187,7 +188,7 @@ def assert_round_trip_through_each_tier(values: Tensor) -> None:
         store.commit(0, rows, values)
 
         assert_same_bits(gathered(store, rows), values)
-        assert_same_bits(gathered(store, rows.long().flip(0)), values.flip(0))
+        assert_same_bits(gathered(store, rows.flip(0)), values.flip(0))
 
 
 def test_every_bit_pattern_round_trips_through_each_tier() -> None:
@@ -224,14 +225,12 @@ def test_row_committed_once_is_served_in_the_final_pseudo_cycle() -> None:
         assert_same_bits(gathered(store, on_device([0])), committed_once)
 
 
-def test_reading_or_committing_a_row_after_its_last_read_raises() -> None:
+def test_reading_a_row_after_its_last_read_raises() -> None:
     schedule = [np.array([0, 1]), np.array([1]), np.array([1])]
     store = store_for(schedule, gpu_slots=1, host_slots=1)
     rows = on_device([0, 1])
     store.commit(0, rows, random_bit_patterns(2, seed=0))
 
-    with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0$"):
-        store.commit(1, rows, random_bit_patterns(2, seed=1))
     with expect.assertRaisesRegex(DeadRowError, "cycle 1 reads 1 rows .* row 0$"):
         gathered(store, rows)
 
@@ -241,28 +240,6 @@ def test_reading_a_row_the_schedule_never_reads_raises() -> None:
 
     with expect.assertRaisesRegex(DeadRowError, "cycle 0 reads 1 rows .* row 1$"):
         gathered(store, on_device([0, 1]))
-
-
-def test_commit_of_a_cycle_that_is_not_the_open_one_is_refused() -> None:
-    store = store_for([np.array([0])] * 3, gpu_slots=1, host_slots=1)
-
-    with expect.assertRaisesRegex(AssertionError, "cycle 1 .* while cycle 0 is open"):
-        store.commit(1, on_device([0]), random_bit_patterns(1, seed=0))
-
-
-def test_committing_a_row_id_twice_is_refused() -> None:
-    store = store_for([np.array([0, 1])] * 2, gpu_slots=1, host_slots=1)
-
-    with expect.assertRaisesRegex(AssertionError, "committed twice"):
-        store.commit(0, on_device([0, 0]), random_bit_patterns(2, seed=0))
-
-
-def test_commit_that_leaves_out_a_last_read_is_refused() -> None:
-    schedule = [np.array([0, 1]), np.array([1])]
-    store = store_for(schedule, gpu_slots=1, host_slots=1)
-
-    with expect.assertRaisesRegex(AssertionError, "cycle 0 does not commit every"):
-        store.commit(0, on_device([1]), random_bit_patterns(1, seed=0))
 
 
 def test_cycles_that_read_nothing_still_close() -> None:
@@ -280,32 +257,42 @@ def test_cycles_that_read_nothing_still_close() -> None:
     assert (store.open_cycle, store.live_rows) == (4, 0)
 
 
-def test_values_that_are_not_one_table_row_per_id_are_refused() -> None:
+def test_gather_into_anything_but_one_table_row_per_id_is_refused() -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
-    row = on_device([0])
     other_dtype = torch.ones(1, ROW_DIM, dtype=torch.float16, device=DEVICE)
     other_width = torch.ones(1, 1, dtype=DTYPE, device=DEVICE)
     other_count = torch.ones(2, ROW_DIM, dtype=DTYPE, device=DEVICE)
 
     for unlike_the_rows in (other_dtype, other_width, other_count):
-        with expect.assertRaisesRegex(AssertionError, "is not 1 table rows"):
-            store.commit(0, row, unlike_the_rows)
-        with expect.assertRaisesRegex(AssertionError, "is not 1 table rows"):
-            store.gather(row, unlike_the_rows)
+        with expect.assertRaisesRegex(ValueError, "is not 1 table rows"):
+            store.gather(on_device([0]), unlike_the_rows)
 
 
-def test_commit_refused_for_capacity_changes_nothing() -> None:
-    # Row 1 is at its last read in cycle 1: the refused commit must not drop it.
-    schedule = [np.array([0, 1]), np.array([1, 2, 3, 4]), np.array([0, 2, 3, 4])]
+def test_refused_commit_changes_nothing() -> None:
+    # Last reads: row 3 in cycle 0, row 1 in cycle 1, the others after the last event.
+    schedule = [np.array([0, 1, 3]), np.array([1, 2, 4, 5]), np.array([0, 2, 4, 5])]
+    other_dtype = torch.ones(2, ROW_DIM, dtype=torch.float16, device=DEVICE)
+    other_width = torch.ones(2, 1, dtype=DTYPE, device=DEVICE)
+    refused_commits_of_cycle_1 = (
+        (2, [1, 2], random_bit_patterns(2, seed=1), ValueError, "cycle 1 is open"),
+        (1, [1, 2], other_dtype, ValueError, "is not 2 table rows"),
+        (1, [1, 2], other_width, ValueError, "is not 2 table rows"),
+        (1, [1, 2], random_bit_patterns(3, seed=1), ValueError, "is not 2 table rows"),
+        (1, [1, 2, 3], random_bit_patterns(3, seed=1), DeadRowError, "row 3$"),
+        (1, [1, 1, 2], random_bit_patterns(3, seed=1), ValueError, "committed twice"),
+        (1, [2], random_bit_patterns(1, seed=1), ValueError, "every row whose last"),
+        (1, [1, 2, 4, 5], random_bit_patterns(4, seed=1), CapacityError, "4 live rows"),
+    )
     store = store_for(schedule, gpu_slots=1, host_slots=1)
-    kept = random_bit_patterns(2, seed=0)
+    kept = random_bit_patterns(3, seed=0)
     store.commit(0, on_device(schedule[0]), kept)
 
-    with expect.assertRaisesRegex(CapacityError, "cycle 1 leaves 4 live rows"):
-        store.commit(1, on_device(schedule[1]), random_bit_patterns(4, seed=1))
+    for cycle, rows, values, error, message in refused_commits_of_cycle_1:
+        with expect.assertRaisesRegex(error, message):
+            store.commit(cycle, on_device(rows), values)
 
-    assert_same_bits(gathered(store, on_device(schedule[0])), kept)
-    assert store.live_rows == 2
+        assert_same_bits(gathered(store, on_device([0, 1])), kept[:2])
+        assert (store.open_cycle, store.live_rows) == (1, 2)
 
 
 def test_new_rows_fill_the_gpu_tier_before_the_host_tier() -> None:

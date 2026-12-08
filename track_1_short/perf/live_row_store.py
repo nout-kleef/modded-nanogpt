@@ -19,11 +19,14 @@ Contract (row ids are integer tensors on the GPU):
     last read is this cycle.
   - A commit that needs more than gpu_slots + host_slots slots raises CapacityError.
     Nothing is ever spilled, evicted or approximated.
+  - Any other breach (values that are not one table row per id, a commit of another
+    cycle than the open one, a row id twice in a commit, a last read left out of its
+    commit) raises ValueError. Every error is raised before the store changes.
+  - One store serves one read schedule, from its first cycle on.
 
 Exactness: rows are copied, never converted, so a stored row comes back bit for bit. A
 row without a slot was either never committed, and still is the zeros it was initialised
-to, or was dropped by the commit of its last-read cycle, after which every read of it
-raises.
+to, or its last-read cycle has been committed, after which every read of it raises.
 
 Tiers: a new row takes a GPU slot while one is free, else a host slot, and stays there
 until dropped.
@@ -39,7 +42,7 @@ NEVER_READ = -1
 NOT_STORED = -1
 # Rows move between an arena and the GPU in chunks of this many, through a staging
 # buffer that is page-locked for the host tier. So only this buffer is pinned, never
-# the arena, and no transient copy exceeds a chunk (96 MB of n-gram rows).
+# the arena, and no transient copy exceeds a chunk (96 MiB of n-gram rows).
 STAGING_ROWS = 2**16
 
 
@@ -142,7 +145,9 @@ class LiveRowStore:
     ) -> None:
         # A copy even on the CPU device, where from_numpy would share the caller's.
         self.last_read_cycle = torch.tensor(last_read_cycle, device=device)
-        self.rows_last_read_in = np.bincount(last_read_cycle - NEVER_READ)
+        self.last_reads_in_cycle = np.bincount(
+            last_read_cycle[last_read_cycle != NEVER_READ]
+        )
         self.slot_of_row = torch.full_like(
             self.last_read_cycle, NOT_STORED, dtype=torch.int32
         )
@@ -166,8 +171,11 @@ class LiveRowStore:
             tier.read(slots, out)
 
     def commit(self, cycle: int, rows: Tensor, values: Tensor) -> None:
+        self._require_open_cycle(cycle)
         self._require_table_rows(rows, values)
-        self._require_reads_of_open_cycle(cycle, rows)
+        self._require_not_dead(rows)
+        self._require_distinct(rows)
+        self._require_every_last_read(rows)
         read_again = self.last_read_cycle[rows] > self.open_cycle
         stored = self.slot_of_row[rows] != NOT_STORED
         dropped, added = rows[stored & ~read_again], rows[read_again & ~stored]
@@ -179,28 +187,36 @@ class LiveRowStore:
             tier.write(slots, values)
         self.open_cycle += 1
 
+    def _require_open_cycle(self, cycle: int) -> None:
+        if cycle != self.open_cycle:
+            raise ValueError(
+                f"cycle {cycle} is committed while cycle {self.open_cycle} is open"
+            )
+
     def _require_table_rows(self, rows: Tensor, values: Tensor) -> None:
         # A copy between unlike tensors would convert or broadcast, silently.
         arena = self.gpu_tier.arena
         table_rows = (arena.dtype, (rows.numel(), arena.shape[1]))
-        assert (values.dtype, tuple(values.shape)) == table_rows, (
-            f"{values.dtype} {tuple(values.shape)} is not {rows.numel()} table rows"
-        )
+        if (values.dtype, tuple(values.shape)) != table_rows:
+            raise ValueError(
+                f"{values.dtype} {tuple(values.shape)} is not {rows.numel()} table rows"
+            )
 
-    def _require_reads_of_open_cycle(self, cycle: int, rows: Tensor) -> None:
-        assert cycle == self.open_cycle, (
-            f"cycle {cycle} is committed while cycle {self.open_cycle} is open"
-        )
-        self._require_not_dead(rows)
-        # Either would go unnoticed: a row id committed twice is given two slots or
-        # frees one twice, and a last read left out keeps its slot for the whole run.
-        assert rows.unique().numel() == rows.numel(), "a row id is committed twice"
-        at_last_read = self.last_read_cycle[rows] == cycle
+    def _require_distinct(self, rows: Tensor) -> None:
+        # Unnoticed otherwise: a repeated row is given two slots, or frees one twice.
+        if rows.unique().numel() != rows.numel():
+            raise ValueError("a row id is committed twice")
+
+    def _require_every_last_read(self, rows: Tensor) -> None:
+        # Unnoticed otherwise: a last read left out keeps its slot for the whole run.
+        at_last_read = self.last_read_cycle[rows] == self.open_cycle
         # A slice, as the counts stop at the latest cycle that is any row's last read.
-        last_reads = self.rows_last_read_in[cycle - NEVER_READ :][:1].sum()
-        assert at_last_read.sum() == last_reads, (
-            f"cycle {cycle} does not commit every row whose last read it is"
-        )
+        last_reads = self.last_reads_in_cycle[self.open_cycle :][:1].sum()
+        if at_last_read.sum() != last_reads:
+            raise ValueError(
+                f"cycle {self.open_cycle} does not commit every row whose last read "
+                "it is"
+            )
 
     def _require_not_dead(self, rows: Tensor) -> None:
         dead = rows[self.last_read_cycle[rows] < self.open_cycle]
@@ -210,12 +226,6 @@ class LiveRowStore:
                 f"was earlier or never, such as row {dead[0].item()}"
             )
 
-    def _release_slots(self, rows: Tensor) -> None:
-        slots = self.slot_of_row[rows]
-        for tier in self.tiers:
-            tier.release(slots[tier.holds(slots)])
-        self.slot_of_row[rows] = NOT_STORED
-
     def _require_capacity(self, more_live_rows: int) -> None:
         if more_live_rows > sum(tier.num_free for tier in self.tiers):
             raise CapacityError(
@@ -224,6 +234,12 @@ class LiveRowStore:
                 f"{self.gpu_tier.num_slots} GPU slots and "
                 f"{self.host_tier.num_slots} host slots"
             )
+
+    def _release_slots(self, rows: Tensor) -> None:
+        slots = self.slot_of_row[rows]
+        for tier in self.tiers:
+            tier.release(slots[tier.holds(slots)])
+        self.slot_of_row[rows] = NOT_STORED
 
     def _assign_slots(self, rows: Tensor) -> None:
         self.slot_of_row[rows] = torch.cat(self._take_slots(rows.numel()))
