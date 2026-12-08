@@ -39,3 +39,10 @@ def test_main_lets_a_failing_test_surface(monkeypatch: pytest.MonkeyPatch) -> No
 
     with pytest.raises(AssertionError, match="a failed check"):
         main([module_name])
+
+
+def test_main_refuses_a_module_without_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    module_name = register_module(monkeypatch, helper=fail)
+
+    with pytest.raises(AssertionError, match="has no test functions"):
+        main([module_name])

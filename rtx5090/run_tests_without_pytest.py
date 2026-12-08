@@ -13,6 +13,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     (module_name,) = sys.argv[1:] if argv is None else argv
     members = vars(importlib.import_module(module_name))
     tests = {name: test for name, test in members.items() if name.startswith("test_")}
+    assert tests, f"{module_name} has no test functions"
     for name, test in tests.items():
         test()
         print(f"PASS {name}")
