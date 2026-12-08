@@ -85,10 +85,12 @@ def bits(values: Tensor) -> Tensor:
 
 
 def gathered(store: LiveRowStore, rows: Tensor) -> Tensor:
+    """Through the head of a larger cache, as the trainer gathers a cycle's rows."""
     # Not empty memory, which is often zeros already: the store must clear the buffer.
-    out = torch.ones(rows.numel(), ROW_DIM, dtype=DTYPE, device=DEVICE)
-    store.gather(rows, out)
-    return out
+    cache = torch.ones(rows.numel() + 1, ROW_DIM, dtype=DTYPE, device=DEVICE)
+    store.gather(rows, cache[:-1])
+    assert (cache[-1] == 1).all()
+    return cache[:-1]
 
 
 def assert_same_bits(actual: Tensor, expected: Tensor) -> None:
@@ -156,6 +158,15 @@ def test_slots_ever_used_stay_within_the_peak_however_large_the_capacity() -> No
         assert len(slots_used) == peak_live
 
 
+def test_store_keeps_its_own_copy_of_the_schedule() -> None:
+    last_read = last_read_cycles(NUM_ROWS, [np.array([0]), np.array([0])])
+    store = LiveRowStore(last_read, ROW_DIM, DTYPE, 1, 0, DEVICE)
+
+    last_read[:] = NEVER_READ
+
+    assert not bits(gathered(store, on_device([0]))).any()
+
+
 def test_rows_never_committed_read_as_zeros() -> None:
     schedule = [np.arange(NUM_ROWS), np.arange(NUM_ROWS)]
     store = store_for(schedule, gpu_slots=0, host_slots=0)
@@ -176,7 +187,7 @@ def assert_round_trip_through_each_tier(values: Tensor) -> None:
         store.commit(0, rows, values)
 
         assert_same_bits(gathered(store, rows), values)
-        assert_same_bits(gathered(store, rows.flip(0)), values.flip(0))
+        assert_same_bits(gathered(store, rows.long().flip(0)), values.flip(0))
 
 
 def test_every_bit_pattern_round_trips_through_each_tier() -> None:

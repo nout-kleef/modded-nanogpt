@@ -75,7 +75,7 @@ class Tier:
         dtype: torch.dtype,
         arena_device: torch.device,
         index_device: torch.device,
-    ):
+    ) -> None:
         self.first_slot = first_slot
         self.num_slots = num_slots
         self.arena = torch.empty(num_slots, row_dim, dtype=dtype, device=arena_device)
@@ -139,8 +139,9 @@ class LiveRowStore:
         gpu_slots: int,
         host_slots: int,
         device: torch.device,
-    ):
-        self.last_read_cycle = torch.from_numpy(last_read_cycle).to(device)
+    ) -> None:
+        # A copy even on the CPU device, where from_numpy would share the caller's.
+        self.last_read_cycle = torch.tensor(last_read_cycle, device=device)
         self.rows_last_read_in = np.bincount(last_read_cycle - NEVER_READ)
         self.slot_of_row = torch.full_like(
             self.last_read_cycle, NOT_STORED, dtype=torch.int32
