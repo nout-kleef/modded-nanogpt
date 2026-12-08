@@ -1,5 +1,5 @@
 #!/bin/sh
-# usage: [TRAIN_SEED=n] rtx5090/run.sh torchrun --standalone --nproc_per_node=1 /modded-nanogpt/train_gpt.py
+# usage: [TRAIN_SEED=n] rtx5090/run.sh python /modded-nanogpt/train_gpt_single_gpu.py
 set -eu
 
 here=$(dirname "$(realpath "$0")")
@@ -9,7 +9,9 @@ gpt2=$mirror/files/openaipublic.blob.core.windows.net/gpt-2/encodings/main
 
 # The trainer writes logs/ under its working directory, so that sits on the volume.
 # tiktoken finds a cached file by the SHA-1 of the URL it would otherwise download.
+# The host has no swap: past this limit the container is killed, not the host's other processes.
 exec podman run --rm --pull=never --network=none --device=nvidia.com/gpu=all \
+    --memory="${CONTAINER_MEMORY:-58g}" \
     --cap-drop=all --security-opt=no-new-privileges \
     --volume="$(dirname "$here"):/modded-nanogpt:ro" \
     --volume="$name-$version-cache:/root" \
@@ -22,5 +24,7 @@ exec podman run --rm --pull=never --network=none --device=nvidia.com/gpu=all \
     --env=PYTHONDONTWRITEBYTECODE=1 \
     --env=TRAIN_SEED \
     --env=NUM_SCHEDULED_ITERATIONS \
+    --env=NGRAM_GPU_ROWS \
+    --env=NGRAM_HOST_ROWS \
     --workdir=/root/runs \
     "localhost/$name:$version" "$@"

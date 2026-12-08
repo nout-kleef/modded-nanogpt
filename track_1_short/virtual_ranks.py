@@ -10,8 +10,8 @@ is combined from the per-rank pieces, in the precisions the collectives see:
   NgramRanks        the n-gram table's cycles and update events (ngram_table.py), on the rows a
                     LiveRowStore holds in place of the 8 shards
 
-The optimizer itself runs as a world of one: its reduces are handed the average, and its one shard is
-the whole parameter, which changes nothing in updates that are per matrix or per element.
+The optimizer itself runs as a world of one (WorldOfOne): its reduces are handed the average, and its
+one shard is the whole parameter, which changes nothing in updates that are per matrix or per element.
 
 The Triton kernels and the constants defined beside them are handed in by the caller, so this module
 imports, and its arithmetic is tested, where Triton is not installed.
@@ -26,6 +26,51 @@ from torch import Tensor, nn
 
 from track_1_short.perf.live_row_store import LiveRowStore
 from track_1_short.sharded_rows import RowOwners
+
+
+class _Done:
+    """A collective's handle, for one rank: nothing was left in flight."""
+
+    def get_future(self) -> "_Done":
+        return self
+
+    def wait(self):
+        pass
+
+
+class WorldOfOne:
+    """torch.distributed's collectives as the optimizer and the tail averages call them, for the one
+    process that stands for every rank: the average over one rank is the rank's own tensor, and its
+    one shard is the whole tensor, so each collective is a copy, or nothing. A one-rank NCCL group
+    computes the same; starting it takes 0.7 GiB of GPU memory, which the 5090's largest steps lack."""
+
+    ReduceOp = torch.distributed.ReduceOp
+
+    @staticmethod
+    def get_world_size() -> int:
+        return 1
+
+    @staticmethod
+    def get_rank() -> int:
+        return 0
+
+    @staticmethod
+    def reduce_scatter_tensor(
+        output: Tensor, input: Tensor, op, async_op: bool = False
+    ) -> _Done:
+        output.copy_(input)
+        return _Done()
+
+    @staticmethod
+    def all_gather_into_tensor(
+        output_tensor: Tensor, input_tensor: Tensor, async_op: bool = False
+    ) -> _Done:
+        output_tensor.copy_(input_tensor)
+        return _Done()
+
+    @staticmethod
+    def all_reduce(tensor: Tensor, op, async_op: bool = False) -> _Done:
+        return _Done()
 
 
 def owner_first(owner: int, world_size: int) -> list[int]:
@@ -374,3 +419,46 @@ class NgramRanks:
         rows = torch.unique(row_ids)
         self.store.gather(rows, self.cache[: rows.numel()])
         return torch.searchsorted(rows, row_ids, out_int32=True)
+
+
+# -----------------------------------------------------------------------------
+# Both tables' events in the optimizer step
+
+
+@dataclass(slots=True)
+class TableEvent:
+    """Both tables' updates, at their place in AnvilAndAdam.step (optim/anvil.py SparseUpdate). Nothing
+    travels between ranks, so only the update itself is left."""
+
+    ngram: NgramRanks
+    value_embeds: ValueEmbedRanks
+    step: int
+    lr: float
+    weight_decay: float
+    eps: float
+
+    def launch(self):
+        pass
+
+    def update(self):
+        self.value_embeds.adam_update()
+        self.ngram.adam_update(self.step, self.lr, self.weight_decay, self.eps)
+
+    def finish(self):
+        pass
+
+
+@dataclass(slots=True)
+class RankTables:
+    """What TrainingManager.step_optimizers asks for the tables' event (as perf/row_prefetch.py RowPrefetch)."""
+
+    ngram: NgramRanks
+    value_embeds: ValueEmbedRanks
+    is_update: Callable[[int], bool]
+
+    def optimizer_event(
+        self, step: int, lr: float, weight_decay: float, eps: float
+    ) -> TableEvent | None:
+        if not self.is_update(step):
+            return None
+        return TableEvent(self.ngram, self.value_embeds, step, lr, weight_decay, eps)

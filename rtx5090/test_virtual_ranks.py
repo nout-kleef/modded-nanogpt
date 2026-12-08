@@ -15,6 +15,7 @@ from track_1_short.virtual_ranks import (
     RankAverage,
     RankGradients,
     ValueEmbedRanks,
+    WorldOfOne,
     owner_first,
 )
 
@@ -52,6 +53,29 @@ def average_over_ranks(rank_tensors: list[Tensor]) -> Tensor:
     for rank_tensor in rank_tensors[1:]:
         total = total + rank_tensor * (1 / WORLD_SIZE)
     return total
+
+
+# -----------------------------------------------------------------------------
+# A world of one rank
+
+
+def test_a_world_of_one_reduces_and_gathers_by_copying() -> None:
+    assert (WorldOfOne.get_world_size(), WorldOfOne.get_rank()) == (1, 0)
+    grad, reduced = randn(4, 3, dtype=BF16, seed=0), torch.zeros(4, 3, dtype=BF16)
+    WorldOfOne.reduce_scatter_tensor(
+        reduced, grad, op=WorldOfOne.ReduceOp.AVG, async_op=True
+    ).get_future().wait()
+    assert torch.equal(reduced, grad)
+
+    # A sharded parameter's one shard is the whole of it, gathered onto itself.
+    param = grad.clone()
+    WorldOfOne.all_gather_into_tensor(
+        param, param[0:4], async_op=True
+    ).get_future().wait()
+    WorldOfOne.all_reduce(
+        param, op=WorldOfOne.ReduceOp.AVG, async_op=True
+    ).get_future().wait()
+    assert torch.equal(param, grad)
 
 
 # -----------------------------------------------------------------------------
