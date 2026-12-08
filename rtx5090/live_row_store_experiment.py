@@ -71,7 +71,7 @@ class ShardWithFullIndex(data.Shard):
     """The loader swaps a partial document index for the full one whenever a background
     scan finishes; a replay with no training between batches would race that scan."""
 
-    def __init__(self, tokens: Tensor, world_size: int = 1):
+    def __init__(self, tokens: Tensor, world_size: int = 1) -> None:
         super().__init__(tokens, world_size)
         self._loader_thread.join()
 
@@ -195,9 +195,11 @@ def pattern_bits(rows: Tensor, events: Tensor) -> Tensor:
 
 
 class WrittenRows:
-    """Which event last wrote each row: all it takes to know every row's bits."""
+    """Which event last wrote each row: all it takes to know every row's bits, and,
+    with the schedule, how many rows a store must hold."""
 
-    def __init__(self) -> None:
+    def __init__(self, last_read_cycle: np.ndarray) -> None:
+        self.last_read_cycle = torch.from_numpy(last_read_cycle).to(DEVICE)
         self.written_in = torch.full(
             (NGRAM_VOCAB_SIZE,), NEVER_WRITTEN, dtype=torch.int16, device=DEVICE
         )
@@ -208,11 +210,10 @@ class WrittenRows:
         bits *= (written_in != NEVER_WRITTEN)[:, None]
         return bits
 
-    def live_rows(self, last_read_cycle: Tensor, event: int) -> int:
-        """Rows written by now and read again later: the store's count, without its
-        slots."""
+    def live_rows(self, event: int) -> int:
+        """Rows written by now and read again later: counted without the store."""
         written = self.written_in != NEVER_WRITTEN
-        return int((written & (last_read_cycle > event)).count_nonzero())
+        return int((written & (self.last_read_cycle > event)).count_nonzero())
 
     def write(self, rows: Tensor, event: int) -> Tensor:
         self.written_in[rows] = event
@@ -274,16 +275,16 @@ def checked_gather(
 
 def run(
     store: LiveRowStore,
+    written: WrittenRows,
     cycles: Iterator[np.ndarray],
     later_reads: Iterator[np.ndarray],
 ) -> dict[str, object]:
-    written = WrittenRows()
     gathers, commits, final_gathers = Stopwatch(), Stopwatch(), Stopwatch()
     live_rows_after_event = []
     for event, host_rows in enumerate(cycles):
         rows = checked_gather(store, written, host_rows, gathers)
         commits.time(store.commit, event, rows, written.write(rows, event))
-        live_rows_after_event.append(written.live_rows(store.last_read_cycle, event))
+        live_rows_after_event.append(written.live_rows(event))
         if store.live_rows != live_rows_after_event[-1]:
             raise AssertionError(f"event {event} leaves {store.live_rows} rows stored")
         if event % PROGRESS_EVERY_EVENTS == 0:
@@ -334,7 +335,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         DEVICE,
     )
     store_gpu_gib = (torch.cuda.memory_allocated() - gpu_bytes_before_store) / GIB
-    measurements = run(store, *read_schedule(args, schedule))
+    written = WrittenRows(last_read)
+    measurements = run(store, written, *read_schedule(args, schedule))
     json.dump(
         {
             "gpu_slots": arguments.gpu_slots,
