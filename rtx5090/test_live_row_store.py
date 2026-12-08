@@ -230,17 +230,32 @@ def test_reading_a_row_the_schedule_never_reads_raises() -> None:
         gathered(store, on_device([0, 1]))
 
 
-def test_rows_that_a_copy_would_convert_or_broadcast_are_refused() -> None:
+def test_values_that_are_not_one_table_row_per_id_are_refused() -> None:
     store = store_for([np.array([0]), np.array([0])], gpu_slots=1, host_slots=1)
     row = on_device([0])
     other_dtype = torch.ones(1, ROW_DIM, dtype=torch.float16, device=DEVICE)
     other_width = torch.ones(1, 1, dtype=DTYPE, device=DEVICE)
+    other_count = torch.ones(2, ROW_DIM, dtype=DTYPE, device=DEVICE)
 
-    for unlike_the_table in (other_dtype, other_width):
-        with expect.assertRaisesRegex(AssertionError, "not the table's"):
-            store.commit(row, unlike_the_table)
-        with expect.assertRaisesRegex(AssertionError, "not the table's"):
-            store.gather(row, unlike_the_table)
+    for unlike_the_rows in (other_dtype, other_width, other_count):
+        with expect.assertRaisesRegex(AssertionError, "is not 1 table rows"):
+            store.commit(row, unlike_the_rows)
+        with expect.assertRaisesRegex(AssertionError, "is not 1 table rows"):
+            store.gather(row, unlike_the_rows)
+
+
+def test_commit_refused_for_capacity_changes_nothing() -> None:
+    # Row 1 is at its last read in cycle 1: the refused commit must not drop it.
+    schedule = [np.array([0, 1]), np.array([1, 2, 3, 4]), np.array([0, 2, 3, 4])]
+    store = store_for(schedule, gpu_slots=1, host_slots=1)
+    kept = random_bit_patterns(2, seed=0)
+    store.commit(on_device(schedule[0]), kept)
+
+    with expect.assertRaisesRegex(CapacityError, "cycle 1 leaves 4 live rows"):
+        store.commit(on_device(schedule[1]), random_bit_patterns(4, seed=1))
+
+    assert_same_bits(gathered(store, on_device(schedule[0])), kept)
+    assert store.live_rows == 2
 
 
 def test_new_rows_fill_the_gpu_tier_before_the_host_tier() -> None:

@@ -154,7 +154,7 @@ class LiveRowStore:
         return sum(tier.slots_in_use for tier in self.tiers)
 
     def gather(self, rows: Tensor, out: Tensor) -> None:
-        self._require_table_rows(out)
+        self._require_table_rows(rows, out)
         self._require_not_dead(rows)
         slots = self.slot_of_row[rows]
         out.zero_()
@@ -162,21 +162,24 @@ class LiveRowStore:
             tier.read(slots, out)
 
     def commit(self, rows: Tensor, values: Tensor) -> None:
-        self._require_table_rows(values)
+        self._require_table_rows(rows, values)
         read_again = self.last_read_cycle[rows] > self.open_cycle
         stored = self.slot_of_row[rows] != NOT_STORED
-        self._release_slots(rows[stored & ~read_again])
-        self._assign_slots(rows[read_again & ~stored])
+        dropped, added = rows[stored & ~read_again], rows[read_again & ~stored]
+        self._require_capacity(added.numel() - dropped.numel())
+        self._release_slots(dropped)
+        self._assign_slots(added)
         slots = self.slot_of_row[rows]
         for tier in self.tiers:
             tier.write(slots, values)
         self.open_cycle += 1
 
-    def _require_table_rows(self, values: Tensor) -> None:
+    def _require_table_rows(self, rows: Tensor, values: Tensor) -> None:
         # A copy between unlike tensors would convert or broadcast, silently.
         arena = self.gpu_tier.arena
-        assert (values.dtype, values.shape[1:]) == (arena.dtype, arena.shape[1:]), (
-            f"{values.dtype} rows shaped {tuple(values.shape)} are not the table's"
+        table_rows = (arena.dtype, (rows.numel(), arena.shape[1]))
+        assert (values.dtype, tuple(values.shape)) == table_rows, (
+            f"{values.dtype} {tuple(values.shape)} is not {rows.numel()} table rows"
         )
 
     def _require_not_dead(self, rows: Tensor) -> None:
@@ -193,15 +196,16 @@ class LiveRowStore:
             tier.release(slots[tier.holds(slots)])
         self.slot_of_row[rows] = NOT_STORED
 
-    def _assign_slots(self, rows: Tensor) -> None:
-        free = sum(tier.num_free for tier in self.tiers)
-        if rows.numel() > free:
+    def _require_capacity(self, more_live_rows: int) -> None:
+        if more_live_rows > sum(tier.num_free for tier in self.tiers):
             raise CapacityError(
                 f"the commit of cycle {self.open_cycle} leaves "
-                f"{self.live_rows + rows.numel()} live rows: more than "
+                f"{self.live_rows + more_live_rows} live rows: more than "
                 f"{self.gpu_tier.num_slots} GPU slots and "
                 f"{self.host_tier.num_slots} host slots"
             )
+
+    def _assign_slots(self, rows: Tensor) -> None:
         self.slot_of_row[rows] = torch.cat(self._take_slots(rows.numel()))
 
     def _take_slots(self, count: int) -> list[Tensor]:
