@@ -153,11 +153,12 @@ def split_attention_segments(cum_lengths: Tensor, cap: int) -> Tensor:
     return torch.tensor(ends, dtype=cum_lengths.dtype)
 
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, staging: PinnedBatchStaging,
-                               align_to_bos: bool = True):
+                               align_to_bos: bool = True, rank: int | None = None, world_size: int | None = None):
     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
     # staging: the pinned slots every batch's H2D copies go through (perf/pinned_batches.py)
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
+    # rank, world_size: whose batches to yield; the process's own by default
+    rank = dist.get_rank() if rank is None else rank
+    world_size = dist.get_world_size() if world_size is None else world_size
     assert num_tokens % world_size == 0, "Batch size must be divisible by world size"
 
     files = [Path(file) for file in sorted(glob.glob(filename_pattern))]
