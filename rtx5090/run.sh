@@ -22,6 +22,7 @@ exec podman run --rm --pull=never --network=none --device=nvidia.com/gpu=all \
     --env=TIKTOKEN_CACHE_DIR=/tiktoken \
     --env=TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor \
     --env=PYTHONDONTWRITEBYTECODE=1 \
+    --env=PYTHONUNBUFFERED=1 \
     --env=TRAIN_SEED \
     --env=NUM_SCHEDULED_ITERATIONS \
     --env=NGRAM_GPU_ROWS \
