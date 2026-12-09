@@ -11,12 +11,14 @@ is combined from the per-rank pieces, in the precisions the collectives see:
                     LiveRowStore holds in place of the 8 shards
 
 The optimizer itself runs as a world of one (WorldOfOne): its reduces are handed the average, and its
-one shard is the whole parameter, which changes nothing in updates that are per matrix or per element.
+one shard is the whole parameter. Adam's update is per element; ANVIL's is per matrix, and runs on one
+rank's matrices at a time (by_shard).
 
 The Triton kernels and the constants defined beside them are handed in by the caller, so this module
 imports, and its arithmetic is tested, where Triton is not installed.
 """
 
+import dataclasses
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 
@@ -71,6 +73,30 @@ class WorldOfOne:
     @staticmethod
     def all_reduce(tensor: Tensor, op, async_op: bool = False) -> _Done:
         return _Done()
+
+
+def by_shard(bank_update: Callable[..., None], world_size: int) -> Callable[..., None]:
+    """An ANVIL bank's update (optim/anvil.py anvil_bank_update) on each rank's shard of the bank in turn.
+    The update is per matrix, but its compiled code follows the shard's shape: on the whole bank the
+    lane energies of qk_bank come out summed in another order."""
+
+    def update(bank):
+        shard_size = bank.grad.shape[0] // world_size
+        for rank in range(world_size):
+            shard = slice(rank * shard_size, (rank + 1) * shard_size)
+            bank_update(
+                dataclasses.replace(
+                    bank,
+                    grad=bank.grad[shard],
+                    velocity=bank.velocity[:, shard],
+                    lane_energy=bank.lane_energy[shard],
+                    mantissa=bank.mantissa[shard],
+                    p_slice=bank.p_slice[shard],
+                    eff_lr=bank.eff_lr[shard],
+                )
+            )
+
+    return update
 
 
 def owner_first(owner: int, world_size: int) -> list[int]:

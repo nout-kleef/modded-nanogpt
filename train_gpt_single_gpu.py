@@ -96,6 +96,7 @@ from track_1_short.virtual_ranks import (
     RankTables,
     ValueEmbedRanks,
     WorldOfOne,
+    by_shard,
 )
 
 # One compiled graph per (stage, sampled-softmax P, train/eval) combination, as in train_gpt.py.
@@ -395,7 +396,7 @@ def train(
     )
 
     training_manager = TrainingManager(
-        compiled_model, schedule, bank_update=anvil_bank_update
+        compiled_model, schedule, bank_update=by_shard(anvil_bank_update, WORLD_SIZE)
     )
     optimizer = training_manager.optimizer
     tail_averages = TailAverages(

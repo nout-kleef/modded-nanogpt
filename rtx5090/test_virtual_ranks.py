@@ -1,6 +1,7 @@
 """The one-process emulation of the ranks against what the ranks' processes compute, spelled out row by
 row and rank by rank at toy scale. The Triton kernels are replaced by their plain-torch definitions."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,6 +17,7 @@ from track_1_short.virtual_ranks import (
     RankGradients,
     ValueEmbedRanks,
     WorldOfOne,
+    by_shard,
     owner_first,
 )
 
@@ -76,6 +78,55 @@ def test_a_world_of_one_reduces_and_gathers_by_copying() -> None:
         param, op=WorldOfOne.ReduceOp.AVG, async_op=True
     ).get_future().wait()
     assert torch.equal(param, grad)
+
+
+@dataclasses.dataclass(slots=True)
+class Bank:
+    """The per-matrix tensors of optim/anvil.py AnvilBank, and one scalar all its matrices share."""
+
+    grad: Tensor
+    velocity: Tensor
+    lane_energy: Tensor
+    mantissa: Tensor
+    p_slice: Tensor
+    eff_lr: Tensor
+    momentum: Tensor
+
+    def states(self) -> tuple[Tensor, ...]:
+        return (
+            self.velocity[0],
+            self.velocity[1],
+            self.lane_energy,
+            self.mantissa,
+            self.p_slice,
+        )
+
+
+def test_a_bank_is_updated_one_ranks_shard_at_a_time_in_place() -> None:
+    matrices, shard_size = 2 * WORLD_SIZE, 2
+    bank = Bank(
+        grad=torch.arange(matrices).float().view(matrices, 1, 1),
+        velocity=torch.zeros(2, matrices, 1, 1),
+        lane_energy=torch.zeros(matrices, 1, 1),
+        mantissa=torch.zeros(matrices, 1, 1),
+        p_slice=torch.zeros(matrices, 1, 1),
+        eff_lr=torch.ones(matrices, 1, 1),
+        momentum=torch.tensor(0.5),
+    )
+    shards_seen = []
+
+    def bank_update(shard: Bank) -> None:
+        shards_seen.append(shard.grad.flatten().tolist())
+        assert shard.momentum is bank.momentum
+        for state in shard.states():
+            assert state.shape == (shard_size, 1, 1)
+            state += shard.grad * shard.eff_lr
+
+    by_shard(bank_update, WORLD_SIZE)(bank)
+
+    assert shards_seen == [[2.0 * rank, 2.0 * rank + 1] for rank in RANKS]
+    for state in bank.states():
+        assert torch.equal(state, bank.grad)
 
 
 # -----------------------------------------------------------------------------
